@@ -103,6 +103,18 @@ The following file types are supported by the mirroring:
 The other file types are ignored by the mirroring. So they won't be
 available on a successfully synchronized peer.
 
+By default, hardlinked regular files are synchronized as separate files. When
+``cephfs_mirror_preserve_hardlinks`` is set to ``true``, ``cephfs-mirror``
+preserves hardlink identity for regular-file link names visible inside the
+mirrored directory tree. The hardlink state is scoped to a single source
+snapshot, persisted only to support restart/resume of an in-progress snapshot
+sync, and removed after that snapshot is synchronized successfully.
+
+Hardlink preservation is best effort within the mirrored directory root.
+Hardlinks with names outside the mirrored root cannot be fully reconstructed,
+and only visible regular-file link names inside the mirrored root are
+preserved.
+
 The mirroring module is disabled by default. To enable the mirroring module,
 run the following command:
 
@@ -1403,6 +1415,7 @@ Configuration Options
 .. confval:: cephfs_mirror_perf_stats_prio
 .. confval:: cephfs_mirror_tick_interval
 .. confval:: cephfs_mirror_blockdiff_min_file_size
+.. confval:: cephfs_mirror_preserve_hardlinks
 
 Re-adding Peers
 ---------------

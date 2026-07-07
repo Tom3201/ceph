@@ -1,3 +1,9 @@
+* CephFS Mirroring: Added optional hardlink-preserving snapshot synchronization
+  for regular files. When ``cephfs_mirror_preserve_hardlinks`` is enabled,
+  ``cephfs-mirror`` preserves hardlink identity for link names visible inside the
+  mirrored directory tree. Hardlink state is scoped to a single source snapshot
+  and persisted only to support restart/resume of in-progress snapshot syncs.
+
 * CephFS: The ``client_force_lazyio`` configuration option is now correctly marked
   as not supporting runtime updates. Previously, the configuration schema indicated
   this option could be changed at runtime, but changes had no effect on opened file
