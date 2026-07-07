@@ -92,9 +92,50 @@ const std::string PEER_CONFIG_KEY_PREFIX = "cephfs/mirror/peer";
 
 // Matches the mgr mirroring omap read batch size (dir_map/load.py MAX_RETURN).
 constexpr size_t SYNC_STAT_OMAP_LOAD_BATCH_SIZE = 256;
+constexpr unsigned int SYNC_ENTRY_STATX_MASK =
+  CEPH_STATX_MODE |
+  CEPH_STATX_UID |
+  CEPH_STATX_GID |
+  CEPH_STATX_SIZE |
+  CEPH_STATX_ATIME |
+  CEPH_STATX_MTIME |
+  CEPH_STATX_INO |
+  CEPH_STATX_NLINK;
 
 std::string entry_path(const std::string &dir, const std::string &name) {
   return dir + "/" + name;
+}
+
+std::string join_cephfs_path(std::string_view dir_root,
+                             std::string_view relpath) {
+  std::string path;
+  if (dir_root.empty() || dir_root == "/") {
+    path = "/";
+  } else if (dir_root.front() == '/') {
+    path = std::string(dir_root);
+  } else {
+    path = "/" + std::string(dir_root);
+  }
+
+  while (path.size() > 1 && path.back() == '/') {
+    path.pop_back();
+  }
+
+  while (!relpath.empty() && relpath.front() == '/') {
+    relpath.remove_prefix(1);
+  }
+
+  if (relpath.empty() || relpath == ".") {
+    return path;
+  }
+  if (path == "/") {
+    return path + std::string(relpath);
+  }
+  return path + "/" + std::string(relpath);
+}
+
+bool preserve_hardlinks_enabled() {
+  return g_ceph_context->_conf.get_val<bool>("cephfs_mirror_preserve_hardlinks");
 }
 
 std::map<std::string, std::string> decode_snap_metadata(snap_metadata *snap_metadata,
@@ -1645,6 +1686,27 @@ int PeerReplayer::SyncMechanism::remote_mkdir(const std::string &epath, const st
   return 0;
 }
 
+int PeerReplayer::SyncMechanism::init_hardlink_map(uint64_t source_fscid,
+                                                   librados::IoCtx& ioctx) {
+  m_hardlinks = std::make_unique<HardlinkMap>(source_fscid, m_peer.uuid,
+                                              m_dir_root, m_current.second);
+  return m_hardlinks->load(ioctx);
+}
+
+int PeerReplayer::SyncMechanism::persist_hardlink_map(librados::IoCtx& ioctx) {
+  if (m_hardlinks == nullptr) {
+    return 0;
+  }
+  return m_hardlinks->persist(ioctx);
+}
+
+int PeerReplayer::SyncMechanism::remove_hardlink_map(librados::IoCtx& ioctx) {
+  if (m_hardlinks == nullptr) {
+    return 0;
+  }
+  return m_hardlinks->remove(ioctx);
+}
+
 #define NR_IOVECS 8 // # iovecs
 #define IOVEC_SIZE (8 * 1024 * 1024) // buffer size for each iovec
 int PeerReplayer::copy_to_remote(const std::string &dir_root,  const std::string &epath,
@@ -1806,11 +1868,103 @@ close_local_fd:
   return r == 0 ? 0 : r;
 }
 
+int PeerReplayer::try_remote_hardlink(std::shared_ptr<SyncMechanism>& syncm,
+                                      const std::string &dir_root,
+                                      const SyncEntry &entry,
+                                      const FHandles &fh, bool *linked) {
+  *linked = false;
+  if (!preserve_hardlinks_enabled() || !entry.is_hardlinked_regular() ||
+      syncm->hardlink_map() == nullptr) {
+    return 0;
+  }
+
+  auto *hardlinks = syncm->hardlink_map();
+  const auto dst_path = join_cephfs_path(dir_root, entry.epath);
+  auto canonical = hardlinks->canonical(entry.source_ino());
+  if (!canonical) {
+    return 0;
+  }
+
+  struct ceph_statx canonical_stx;
+  int r = ceph_statx(m_remote_mount, canonical->c_str(), &canonical_stx,
+                     CEPH_STATX_INO, AT_STATX_DONT_SYNC | AT_SYMLINK_NOFOLLOW);
+  if (r == -ENOENT) {
+    hardlinks->remove_path(entry.source_ino(), *canonical);
+    r = syncm->persist_hardlink_map(*m_local_ioctx);
+    return r < 0 ? r : 0;
+  }
+  if (r < 0) {
+    derr << ": failed to stat remote hardlink canonical=" << *canonical
+         << ": " << cpp_strerror(r) << dendl;
+    return r;
+  }
+
+  struct ceph_statx dst_stx;
+  r = ceph_statx(m_remote_mount, dst_path.c_str(), &dst_stx,
+                 CEPH_STATX_INO, AT_STATX_DONT_SYNC | AT_SYMLINK_NOFOLLOW);
+  if (r == 0) {
+    if (dst_stx.stx_ino == canonical_stx.stx_ino) {
+      hardlinks->add_path(entry.source_ino(), dst_path);
+      r = syncm->persist_hardlink_map(*m_local_ioctx);
+      if (r < 0) {
+        return r;
+      }
+      *linked = true;
+      return 0;
+    }
+
+    r = ceph_unlinkat(m_remote_mount, fh.r_fd_dir_root, entry.epath.c_str(), 0);
+    if (r < 0) {
+      derr << ": failed to unlink remote path before hardlink=" << entry.epath
+           << ": " << cpp_strerror(r) << dendl;
+      return r;
+    }
+  } else if (r != -ENOENT && r != -ENOTDIR) {
+    derr << ": failed to stat remote hardlink dst=" << dst_path
+         << ": " << cpp_strerror(r) << dendl;
+    return r;
+  }
+
+  r = ceph_link(m_remote_mount, canonical->c_str(), dst_path.c_str());
+  if (r < 0) {
+    derr << ": failed to link remote hardlink canonical=" << *canonical
+         << ", dst=" << dst_path << ": " << cpp_strerror(r) << dendl;
+    return r;
+  }
+
+  hardlinks->add_path(entry.source_ino(), dst_path);
+  r = syncm->persist_hardlink_map(*m_local_ioctx);
+  if (r < 0) {
+    return r;
+  }
+  *linked = true;
+  return 0;
+}
+
 int PeerReplayer::remote_file_op(std::shared_ptr<SyncMechanism>& syncm, const std::string &dir_root,
-                                 const std::string &epath, const struct ceph_statx &stx,
-                                 bool sync_check, const FHandles &fh, bool need_data_sync, bool need_attr_sync) {
+                                 const SyncEntry &entry, const FHandles &fh,
+                                 bool need_data_sync, bool need_attr_sync) {
+  const auto& epath = entry.epath;
+  const auto& stx = entry.stx;
+  const bool sync_check = entry.sync_check;
   dout(10) << ": dir_root=" << dir_root << ", epath=" << epath << ", need_data_sync=" << need_data_sync
            << ", need_attr_sync=" << need_attr_sync << dendl;
+
+  std::unique_lock hardlink_locker(syncm->hardlink_lock(), std::defer_lock);
+  const bool hardlink_handled = preserve_hardlinks_enabled() &&
+                                entry.is_hardlinked_regular() &&
+                                syncm->hardlink_map() != nullptr;
+  if (hardlink_handled) {
+    hardlink_locker.lock();
+    bool linked = false;
+    int r = try_remote_hardlink(syncm, dir_root, entry, fh, &linked);
+    if (r < 0) {
+      return r;
+    }
+    if (linked) {
+      need_data_sync = false;
+    }
+  }
 
   int r;
   if (need_data_sync) {
@@ -1882,6 +2036,20 @@ int PeerReplayer::remote_file_op(std::shared_ptr<SyncMechanism>& syncm, const st
     if (r < 0) {
       derr << ": failed to change [am]time on remote directory=" << epath << ": "
            << cpp_strerror(r) << dendl;
+      return r;
+    }
+  }
+
+  if (hardlink_handled) {
+    auto *hardlinks = syncm->hardlink_map();
+    const auto dst_path = join_cephfs_path(dir_root, entry.epath);
+    if (!hardlinks->canonical(entry.source_ino())) {
+      hardlinks->set_canonical(entry.source_ino(), dst_path);
+    } else {
+      hardlinks->add_path(entry.source_ino(), dst_path);
+    }
+    r = syncm->persist_hardlink_map(*m_local_ioctx);
+    if (r < 0) {
       return r;
     }
   }
@@ -2466,8 +2634,7 @@ PeerReplayer::SnapDiffSync::~SnapDiffSync() {
 int PeerReplayer::SnapDiffSync::init_sync() {
   struct ceph_statx tstx;
   int r = ceph_fstatx(m_local, m_fh->c_fd, &tstx,
-                      CEPH_STATX_MODE | CEPH_STATX_UID | CEPH_STATX_GID |
-                      CEPH_STATX_SIZE | CEPH_STATX_ATIME | CEPH_STATX_MTIME,
+                      SYNC_ENTRY_STATX_MASK,
                       AT_STATX_DONT_SYNC | AT_SYMLINK_NOFOLLOW);
   if (r < 0) {
     derr << ": failed to stat snap=" << m_current.first << ": " << cpp_strerror(r)
@@ -2633,8 +2800,7 @@ int PeerReplayer::SnapDiffSync::get_entry(std::string *epath, struct ceph_statx 
 
         struct ceph_statx estx;
         r = ceph_statxat(m_local, m_fh->c_fd, _epath.c_str(), &estx,
-                         CEPH_STATX_MODE | CEPH_STATX_UID | CEPH_STATX_GID |
-                         CEPH_STATX_SIZE | CEPH_STATX_ATIME | CEPH_STATX_MTIME,
+                         SYNC_ENTRY_STATX_MASK,
                          AT_STATX_DONT_SYNC | AT_SYMLINK_NOFOLLOW);
         if (r < 0) {
           derr << ": failed to stat epath=" << epath << ", r=" << r << dendl;
@@ -2809,8 +2975,7 @@ PeerReplayer::RemoteSync::~RemoteSync() {
 int PeerReplayer::RemoteSync::init_sync() {
   struct ceph_statx tstx;
   int r = ceph_fstatx(m_local, m_fh->c_fd, &tstx,
-                      CEPH_STATX_MODE | CEPH_STATX_UID | CEPH_STATX_GID |
-                      CEPH_STATX_SIZE | CEPH_STATX_ATIME | CEPH_STATX_MTIME,
+                      SYNC_ENTRY_STATX_MASK,
                       AT_STATX_DONT_SYNC | AT_SYMLINK_NOFOLLOW);
   if (r < 0) {
     derr << ": failed to stat snap=" << m_current.first << ": " << cpp_strerror(r)
@@ -2860,8 +3025,7 @@ int PeerReplayer::RemoteSync::get_entry(std::string *epath, struct ceph_statx *s
     while (true) {
       struct dirent de;
       r = ceph_readdirplus_r(m_local, entry.dirp, &de, NULL,
-                             CEPH_STATX_MODE | CEPH_STATX_UID | CEPH_STATX_GID |
-                             CEPH_STATX_SIZE | CEPH_STATX_ATIME | CEPH_STATX_MTIME,
+                             SYNC_ENTRY_STATX_MASK,
                              AT_STATX_DONT_SYNC | AT_SYMLINK_NOFOLLOW, NULL);
       if (r < 0) {
         derr << ": failed to local read directory=" << entry.epath << dendl;
@@ -2876,8 +3040,7 @@ int PeerReplayer::RemoteSync::get_entry(std::string *epath, struct ceph_statx *s
         struct ceph_statx cstx;
         auto _epath = entry_path(entry.epath, d_name);
         r = ceph_statxat(m_local, m_fh->c_fd, _epath.c_str(), &cstx,
-                         CEPH_STATX_MODE | CEPH_STATX_UID | CEPH_STATX_GID |
-                         CEPH_STATX_SIZE | CEPH_STATX_ATIME | CEPH_STATX_MTIME,
+                         SYNC_ENTRY_STATX_MASK,
                          AT_STATX_DONT_SYNC | AT_SYMLINK_NOFOLLOW);
         if (r < 0) {
           derr << ": failed to stat epath=" << _epath << ": " << cpp_strerror(r)
@@ -2991,6 +3154,17 @@ int PeerReplayer::do_synchronize(const std::string &dir_root, const Snapshot &cu
     return r;
   }
 
+  if (preserve_hardlinks_enabled()) {
+    r = syncm->init_hardlink_map(m_filesystem.fscid, *m_local_ioctx);
+    if (r < 0) {
+      derr << ": failed to initialize hardlink map dir_root=" << dir_root
+           << ": " << cpp_strerror(r) << dendl;
+      ceph_close(m_local_mount, fh.c_fd);
+      ceph_close(fh.p_mnt, fh.p_fd);
+      return r;
+    }
+  }
+
   enqueue_syncm(syncm);
 
   // starting from this point we shouldn't care about manual closing of fh.c_fd,
@@ -3060,6 +3234,12 @@ int PeerReplayer::do_synchronize(const std::string &dir_root, const Snapshot &cu
                     snap_meta, sizeof(snap_meta)/sizeof(snap_metadata));
     if (r < 0) {
       derr << ": failed to snap remote directory dir_root=" << dir_root
+           << ": " << cpp_strerror(r) << dendl;
+      return r;
+    }
+    r = syncm->remove_hardlink_map(*m_local_ioctx);
+    if (r < 0) {
+      derr << ": failed to remove hardlink map dir_root=" << dir_root
            << ": " << cpp_strerror(r) << dendl;
       return r;
     }
@@ -3560,8 +3740,7 @@ void PeerReplayer::run_datasync(SnapshotDataSyncThread *data_replayer) {
 	      << need_data_sync << " attr_sync=" << need_attr_sync << dendl;
       if (need_data_sync || need_attr_sync) {
         r = remote_file_op(syncm, std::string(syncm->get_m_dir_root()),
-                           entry.epath, entry.stx, entry.sync_check, fh,
-                           need_data_sync, need_attr_sync);
+                           entry, fh, need_data_sync, need_attr_sync);
         if (r < 0) {
           dout(5) << ": remote_file_op failed, cannot proceed sync: " << cpp_strerror(r)
                   << " dir_root=" << syncm->get_m_dir_root() << " epath=" << entry.epath << dendl;

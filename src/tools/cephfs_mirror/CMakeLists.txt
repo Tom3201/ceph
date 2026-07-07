@@ -3,6 +3,7 @@ set(cephfs_mirror_internal
   ClusterWatcher.cc
   Mirror.cc
   FSMirror.cc
+  HardlinkMap.cc
   InstanceWatcher.cc
   MirrorWatcher.cc
   PeerReplayer.cc

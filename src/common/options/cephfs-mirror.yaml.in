@@ -66,6 +66,18 @@ options:
   default: 16_M
   services:
   - cephfs-mirror
+- name: cephfs_mirror_preserve_hardlinks
+  type: bool
+  level: advanced
+  desc: Preserve hardlink relationships while syncing CephFS snapshots
+  long_desc: >
+    When enabled, cephfs-mirror detects regular files with nlink > 1 and
+    preserves hardlink identity for link names visible inside the mirrored
+    directory tree. The hardlink map is scoped to a single source snapshot and
+    is persisted only to support restart/resume of an in-progress snapshot sync.
+  default: false
+  services:
+  - cephfs-mirror
 - name: cephfs_mirror_action_update_interval
   type: secs
   level: advanced

@@ -8,6 +8,7 @@
 #include "common/Thread.h"
 #include "mds/FSMap.h"
 #include "ServiceDaemon.h"
+#include "HardlinkMap.h"
 #include "Types.h"
 #include "json_spirit/json_spirit.h"
 #include "Checkpoint.h"
@@ -15,6 +16,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <queue>
 #include <set>
 #include <stack>
@@ -227,6 +229,18 @@ private:
     bool sync_is_snapdiff() const {
       return is_snapdiff;
     }
+
+    bool is_hardlinked_regular() const {
+      return S_ISREG(stx.stx_mode) && stx.stx_nlink > 1;
+    }
+
+    uint64_t source_ino() const {
+      return stx.stx_ino;
+    }
+
+    uint64_t source_nlink() const {
+      return stx.stx_nlink;
+    }
   };
 
   class SyncMechanism {
@@ -323,6 +337,15 @@ private:
     bool wait_for_sync();
 
     int remote_mkdir(const std::string &epath, const struct ceph_statx &stx);
+    int init_hardlink_map(uint64_t source_fscid, librados::IoCtx& ioctx);
+    int persist_hardlink_map(librados::IoCtx& ioctx);
+    int remove_hardlink_map(librados::IoCtx& ioctx);
+    HardlinkMap* hardlink_map() {
+      return m_hardlinks.get();
+    }
+    ceph::mutex& hardlink_lock() {
+      return m_hardlink_lock;
+    }
   protected:
     PeerReplayer& m_peer_replayer;
     // It's not used in RemoteSync but required to be accessed in datasync threads
@@ -333,6 +356,9 @@ private:
     Peer m_peer;
     Snapshot m_current;
     boost::optional<Snapshot> m_prev;
+    std::unique_ptr<HardlinkMap> m_hardlinks;
+    ceph::mutex m_hardlink_lock =
+      ceph::make_mutex("cephfs::mirror::SyncMechanism::m_hardlink_lock");
     std::stack<PeerReplayer::SyncEntry> m_sync_stack;
 
     mutable ceph::mutex sdq_lock;
@@ -799,9 +825,12 @@ private:
                   boost::optional<Snapshot> prev);
   int do_sync_snaps(const std::string &dir_root);
 
+  int try_remote_hardlink(std::shared_ptr<SyncMechanism>& syncm,
+                          const std::string &dir_root, const SyncEntry &entry,
+                          const FHandles &fh, bool *linked);
   int remote_file_op(std::shared_ptr<SyncMechanism>& syncm, const std::string &dir_root,
-                     const std::string &epath, const struct ceph_statx &stx,
-                     bool sync_check, const FHandles &fh, bool need_data_sync, bool need_attr_sync);
+                     const SyncEntry &entry, const FHandles &fh,
+                     bool need_data_sync, bool need_attr_sync);
   int copy_to_remote(const std::string &dir_root, const std::string &epath, const struct ceph_statx &stx,
                      const FHandles &fh, uint64_t num_blocks, struct cblock *b);
   int sync_perms(const std::string& path);
