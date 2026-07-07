@@ -767,6 +767,16 @@ class TestMirroring(CephFSTestCase):
         log.debug(f'destination snapshot checksum {snap_name} {dest_res}')
         self.assertTrue(source_res == dest_res)
 
+    def assert_remote_snapshot_hardlinks(self, dir_name, snap_name, paths, nlink):
+        stats = [
+            self.mount_b.stat(f'{dir_name}/.snap/{snap_name}/{path}')
+            for path in paths
+        ]
+        inos = {st['st_ino'] for st in stats}
+        nlinks = {st['st_nlink'] for st in stats}
+        self.assertEqual(1, len(inos))
+        self.assertEqual({nlink}, nlinks)
+
     def mirror_dirmap(self, fs_name, dir_name):
         return json.loads(self.get_ceph_cmd_stdout(
             'fs', 'snapshot', 'mirror', 'dirmap', fs_name, dir_name))
@@ -1969,6 +1979,58 @@ class TestMirroring(CephFSTestCase):
         res = self.mirror_daemon_command(f'counter dump for fs: {self.primary_fs_name}', 'counter', 'dump')
         vafter = res[TestMirroring.PERF_COUNTER_KEY_NAME_CEPHFS_MIRROR_PEER][0]
         self.assertGreater(vafter["counters"]["snaps_synced"], vbefore["counters"]["snaps_synced"])
+        self.remove_directory(self.primary_fs_name, self.primary_fs_id, '/d0')
+        self.disable_mirroring(self.primary_fs_name, self.primary_fs_id)
+
+    def test_cephfs_mirror_hardlink_sync(self):
+        self.config_set('client.mirror', 'cephfs_mirror_preserve_hardlinks', 'true')
+        self.setup_mount_b(mds_perm='rw')
+        self.mount_a.run_shell(["mkdir", "-p", "d0/a", "d0/b"])
+        self.mount_a.run_shell_payload("echo data > d0/a/file")
+        self.mount_a.run_shell(["ln", "d0/a/file", "d0/b/file-link"])
+
+        self.enable_mirroring(self.primary_fs_name, self.primary_fs_id)
+        self.add_directory(self.primary_fs_name, self.primary_fs_id, '/d0')
+        self.peer_add(self.primary_fs_name, self.primary_fs_id,
+                      "client.mirror_remote@ceph", self.secondary_fs_name)
+
+        self.mount_a.run_shell(["mkdir", "d0/.snap/snap0"])
+        self.check_peer_status(self.primary_fs_name, self.primary_fs_id,
+                               "client.mirror_remote@ceph", '/d0', 'snap0', 1)
+        self.verify_snapshot('d0', 'snap0')
+        self.assert_remote_snapshot_hardlinks(
+            'd0', 'snap0', ['a/file', 'b/file-link'], 2)
+
+        self.remove_directory(self.primary_fs_name, self.primary_fs_id, '/d0')
+        self.disable_mirroring(self.primary_fs_name, self.primary_fs_id)
+
+    def test_cephfs_mirror_incremental_hardlink_sync(self):
+        self.config_set('client.mirror', 'cephfs_mirror_preserve_hardlinks', 'true')
+        self.setup_mount_b(mds_perm='rw')
+        self.mount_a.run_shell(["mkdir", "-p", "d0/a", "d0/b", "d0/c"])
+        self.mount_a.run_shell_payload("echo data > d0/a/file")
+        self.mount_a.run_shell(["ln", "d0/a/file", "d0/b/file-link"])
+
+        self.enable_mirroring(self.primary_fs_name, self.primary_fs_id)
+        self.add_directory(self.primary_fs_name, self.primary_fs_id, '/d0')
+        self.peer_add(self.primary_fs_name, self.primary_fs_id,
+                      "client.mirror_remote@ceph", self.secondary_fs_name)
+
+        self.mount_a.run_shell(["mkdir", "d0/.snap/snap0"])
+        self.check_peer_status(self.primary_fs_name, self.primary_fs_id,
+                               "client.mirror_remote@ceph", '/d0', 'snap0', 1)
+        self.verify_snapshot('d0', 'snap0')
+        self.assert_remote_snapshot_hardlinks(
+            'd0', 'snap0', ['a/file', 'b/file-link'], 2)
+
+        self.mount_a.run_shell(["ln", "d0/a/file", "d0/c/file-link"])
+        self.mount_a.run_shell(["mkdir", "d0/.snap/snap1"])
+        self.check_peer_status(self.primary_fs_name, self.primary_fs_id,
+                               "client.mirror_remote@ceph", '/d0', 'snap1', 2)
+        self.verify_snapshot('d0', 'snap1')
+        self.assert_remote_snapshot_hardlinks(
+            'd0', 'snap1', ['a/file', 'b/file-link', 'c/file-link'], 3)
+
         self.remove_directory(self.primary_fs_name, self.primary_fs_id, '/d0')
         self.disable_mirroring(self.primary_fs_name, self.primary_fs_id)
 
